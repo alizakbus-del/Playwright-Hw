@@ -1,0 +1,14 @@
+{
+  "name": "linkedin-job-automation",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Playwright homework: search LinkedIn jobs and apply to ONE job with human-in-the-loop safeguards.",
+  "scripts": {
+    "test": "playwright test",
+    "apply": "playwright test linkedin-job-automation.spec.js --headed",
+    "report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1"
+  }
+}
