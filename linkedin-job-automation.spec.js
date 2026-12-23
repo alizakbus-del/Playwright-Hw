@@ -139,8 +139,13 @@ const L = {
   locationButton: (page) => page.getByRole('main').getByRole('button', { name: /^Location/ }).first(),
   locationBox: (page) => page.getByRole('textbox', { name: /^Location$/i }).first(),
   easyApplyFilter: (page) => page.getByRole('checkbox', { name: 'Filter by Easy Apply' }),
-  filterMenuButton: (page, group) => page.getByRole('button', { name: `Filter by ${group}` }),
-  filterOption: (page, option) => page.getByRole('checkbox', { name: option, exact: true }),
+  // Once a filter is active LinkedIn renames its button after the selection ("Filter by Entry-level")
+  filterMenuButton: (page, group) => page.getByRole('toolbar').getByRole('button', {
+    name: new RegExp(`^Filter by (${[group, ...FILTER_OPTIONS[group]].map(escapeRe).join('|')})\\b`),
+  }).first(),
+  // Menu options carry an aria-label attribute; the toolbar button's own checkbox does not
+  filterOption: (page, option) => page.locator(`input[type="checkbox"][aria-label="${option}"]`).first(),
+  showResults: (page) => page.getByText('Show results', { exact: true }).filter({ visible: true }).first(),
   // Result cards are buttons named "<title> <company> … Dismiss <title> job …"
   jobCards: (page) => page.getByRole('main').getByRole('button', { name: /^(?!Dismiss ).*Dismiss .+ job/ }),
   detailTitleLink: (page) => page.locator('a[href*="/jobs/view/"]').filter({ visible: true }).first(),
@@ -148,6 +153,10 @@ const L = {
   easyApplyButton: (page) => page.getByRole('button', { name: /easy apply to this job/i }).first(),
   applyDialog: (page) => page.getByRole('dialog').filter({ visible: true }).last(),
 };
+
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 /** Text of the "About the job" section of the open listing. */
 async function readDescription(page) {
@@ -160,31 +169,58 @@ async function readDescription(page) {
   });
 }
 
+/**
+ * LinkedIn's filter checkboxes are visually hidden <input>s behind styled labels.
+ * Click the visible label if there is one; otherwise trigger the input's own click
+ * (the same event a user's click on the label sends).
+ */
+async function toggleCheckbox(page, box) {
+  const id = await box.getAttribute('id');
+  const label = id ? page.locator(`label[for="${id}"]`).filter({ visible: true }) : null;
+  if (label && (await label.count())) await label.first().click();
+  else await box.evaluate((el) => /** @type {HTMLElement} */ (el).click());
+}
+
+/** Opens a filter menu (if needed) and waits for its options. */
+async function openFilterMenu(page, group) {
+  const first = L.filterOption(page, FILTER_OPTIONS[group][0]);
+  if (!(await first.count())) await L.filterMenuButton(page, group).click();
+  await expect(first).toBeAttached({ timeout: 10_000 });
+}
+
 /** Sets one toolbar filter menu so that exactly the `wanted` options are ticked. */
 async function setFilterGroup(page, group, wanted) {
   const options = FILTER_OPTIONS[group];
   const unknown = wanted.filter((w) => !options.includes(w));
   if (unknown.length) throw new Error(`Unknown ${group} option(s): ${unknown.join(', ')}. Valid: ${options.join(', ')}`);
 
+  await openFilterMenu(page, group);
+  let changed = false;
   for (const option of options) {
     const box = L.filterOption(page, option);
-    if (!(await box.isVisible().catch(() => false))) {
-      await L.filterMenuButton(page, group).click();
-      await expect(box).toBeVisible({ timeout: 10_000 });
-    }
     const want = wanted.includes(option);
     if ((await box.isChecked()) !== want) {
-      await box.click().catch(() => page.getByText(option, { exact: true }).last().click());
-      await page.waitForTimeout(1500); // results refresh after each change
+      const text = box.locator('xpath=../../..').getByText(option, { exact: true });
+      if (await text.isVisible().catch(() => false)) await text.click();
+      else await toggleCheckbox(page, box);
+      await page.waitForTimeout(400);
+      expect(await box.isChecked(), `${group} → ${option}`).toBe(want);
+      changed = true;
     }
+  }
+  // Ticks are only pending until "Show results" is pressed (Escape would discard them)
+  const show = L.showResults(page);
+  if (changed && (await show.isVisible().catch(() => false))) {
+    await show.click();
+    await page.waitForTimeout(2500); // results reload
+  } else {
+    await closeMenus(page);
   }
 }
 
 /** Reads back which options of a filter menu are ticked. */
 async function readFilterGroup(page, group) {
-  const first = L.filterOption(page, FILTER_OPTIONS[group][0]);
-  if (!(await first.isVisible().catch(() => false))) await L.filterMenuButton(page, group).click();
-  await expect(first).toBeVisible({ timeout: 10_000 });
+  await openFilterMenu(page, group);
   const ticked = [];
   for (const option of FILTER_OPTIONS[group]) {
     if (await L.filterOption(page, option).isChecked()) ticked.push(option);
@@ -234,8 +270,10 @@ async function fillKnownFields(dialog) {
 }
 
 async function dialogHasErrors(dialog) {
+  // LinkedIn's class names change, so also match the visible error wording
   const errs = dialog
     .locator('.artdeco-inline-feedback--error, [data-test-form-element-error-messages], [aria-invalid="true"]')
+    .or(dialog.getByText(/^(please (enter|make|select)|this field is required|enter a (valid|whole|decimal))/i))
     .filter({ visible: true });
   return (await errs.count()) > 0;
 }
@@ -340,13 +378,6 @@ test('LinkedIn: search, verify and apply to ONE job', async ({ browser }, testIn
       await page.waitForTimeout(2500);
     }
 
-    // Easy Apply only – external company sites are out of scope
-    const easy = L.easyApplyFilter(page);
-    if (!(await easy.isChecked())) {
-      await easy.click();
-      await page.waitForTimeout(2000);
-    }
-
     // Menu filters. LinkedIn's AI search may tick options by itself, so every option is set.
     await setFilterGroup(page, 'Experience level', CONFIG.experienceLevels);
     await closeMenus(page);
@@ -354,6 +385,14 @@ test('LinkedIn: search, verify and apply to ONE job', async ({ browser }, testIn
     await closeMenus(page);
     await setFilterGroup(page, 'Workplace type', CONFIG.workplaceTypes);
     await closeMenus(page);
+
+    // Easy Apply only – external company sites are out of scope.
+    // Set last: the toolbar is rebuilt each time a menu filter is applied.
+    const easy = L.easyApplyFilter(page);
+    if (!(await easy.isChecked())) {
+      await toggleCheckbox(page, easy);
+      await page.waitForTimeout(2500);
+    }
     await stopForVerificationIfNeeded(page, testInfo);
 
     // Verify every filter is really active
@@ -384,14 +423,16 @@ test('LinkedIn: search, verify and apply to ONE job', async ({ browser }, testIn
     for (let i = 0; i < total; i++) {
       const card = cards.nth(i);
       await card.scrollIntoViewIfNeeded();
-      const name = (await card.getAttribute('aria-label')) || (await card.innerText());
-      const title = (name.match(/Dismiss (.+?) job/) || [])[1] || '';
+      // The card's ✕ button is labelled "Dismiss <title> job" – the most reliable source of the title
+      const dismissLabel = (await card.getByRole('button', { name: /^Dismiss .+ job$/ }).first().getAttribute('aria-label').catch(() => '')) || '';
+      let title = (dismissLabel.match(/^Dismiss (.+) job$/) || [])[1] || '';
       if (/\bApplied\b/.test(await card.innerText())) continue; // skip jobs already applied to
 
       // 6. Open the listing (click the left part of the card, away from the Dismiss ✕)
       await card.click({ position: { x: 60, y: 20 } });
       await stopForVerificationIfNeeded(page, testInfo);
-      await expect(L.detailTitleLink(page)).toContainText(title.slice(0, 20), { timeout: 15_000 }).catch(() => {});
+      if (title) await expect(L.detailTitleLink(page)).toContainText(title.slice(0, 20), { timeout: 15_000 }).catch(() => {});
+      title = title || ((await L.detailTitleLink(page).innerText().catch(() => '')) || '').trim();
 
       // 7. Read & verify the description
       const description = (await readDescription(page).catch(() => '')).toLowerCase();
